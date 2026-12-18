@@ -19,8 +19,8 @@ class MetalBuffer extends BaseGpuBuffer {
 	boolean arena;
 	private final MetalEncoder encoder;
 	private boolean closed, mapped;
-	/** Memory rename() moved off and the GPU is done with, for the next rename. */
-	private final ArrayDeque<Long> spares = new ArrayDeque<>();
+	/** Only renamed buffers need a spare queue. Transient views never rename. */
+	private ArrayDeque<Long> spares;
 
 	MetalBuffer(MetalEncoder encoder, long handle, @GpuBuffer.Usage int usage, long size) {
 		this(encoder, handle, usage, size, Native.bufferContents(handle));
@@ -43,8 +43,10 @@ class MetalBuffer extends BaseGpuBuffer {
 		if (!this.closed) {
 			this.closed = true;
 			this.encoder.releaseLater(this.handle);
-			for (long spare : this.spares) this.encoder.releaseLater(spare);
-			this.spares.clear();
+			if (this.spares != null) {
+				for (long spare : this.spares) this.encoder.releaseLater(spare);
+				this.spares = null;
+			}
 		}
 	}
 
@@ -56,13 +58,16 @@ class MetalBuffer extends BaseGpuBuffer {
 	boolean rename() {
 		if (this.mapped || this.arena) return false;
 		long old = this.handle;
-		Long spare = this.spares.poll();
+		Long spare = this.spares == null ? null : this.spares.poll();
 		this.handle = spare != null ? spare : Native.bufferNew(this.encoder.ctx, this.size());
 		this.address = Native.bufferContents(this.handle);
 		this.lastUse = -1;
 		this.encoder.afterGpuFinishes(() -> {
 			if (this.closed) Native.release(old);
-			else this.spares.add(old);
+			else {
+				if (this.spares == null) this.spares = new ArrayDeque<>(2);
+				this.spares.add(old);
+			}
 		});
 		return true;
 	}

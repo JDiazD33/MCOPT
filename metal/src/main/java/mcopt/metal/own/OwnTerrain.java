@@ -428,7 +428,7 @@ public final class OwnTerrain {
 	 * runs: per draw unit {first quad (from quadStart), quads, bucket, plane bound in 1/256 blocks, bounds lo, hi (whole blocks,
 	 * section-relative + 16, x | y << 8 | z << 16)}.
 	 */
-	/** subs: -Dmcopt.own.mesh.subbox's two sub-box words per unit (OwnQuads.subboxes), or null. */
+	/** subs: -Dmcopt.own.mesh.subbox's two sub-box words per unit (OwnSubBoxes.build), or null. */
 	/**
 	 * qrecUnit, qrecUnits: -Dmcopt.own.mesh.qrec's arena units holding the layer as 40-byte records (quadStart is then the first
 	 * record's index, 40 bytes each) and, after them, its stubs' 64-byte quads; or -1, 0 (64 bytes a quad at quadStart).
@@ -743,11 +743,8 @@ public final class OwnTerrain {
 				this.arenaLock.readLock().unlock();
 			}
 		}
-		int[] runs = quads.runs(RUN), subs = null;
-		if (OwnQuads.SUBBOX) {
-			int[][] boxes = quads.arenaBoxes();
-			subs = OwnQuads.subboxes(runs, boxes[0], boxes[1], null);
-		}
+		int[] runs = quads.runs(RUN);
+		int[] subs = OwnQuads.SUBBOX ? OwnSubBoxes.build(runs, quads.lo, quads.hi) : null;
 		this.meshes.computeIfAbsent(mesh, k -> new OwnMesh()).layers[layer == ChunkSectionLayer.SOLID ? 0 : 1] = new Layer(start, n, runs, mat, subs, qrecUnit, qrecUnits, raw, 0);
 		if (STATS) {
 			STORES.increment();

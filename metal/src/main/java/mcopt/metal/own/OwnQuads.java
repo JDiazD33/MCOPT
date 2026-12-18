@@ -53,6 +53,9 @@ public final class OwnQuads {
 	static final boolean CLUSTER = ORDER_MODE.equals("cluster") || CELL && !CELLRUN;
 	private static final int CELL_SHIFT = Integer.numberOfTrailingZeros(Math.max(2, Math.min(16, Integer.highestOneBit(Integer.getInteger("mcopt.own.mesh.cell", ORDER_MODE.equals("facecell") || ORDER_MODE.equals("cellrun") ? 8 : 4)))));
 
+	// Comparing cell coordinates needs only the high bits of each packed axis, not a Morton code.
+	private static final int CELL_MASK = (255 & (-1 << CELL_SHIFT)) * 0x010101;
+
 	/**
 	 * -Dmcopt.own.mesh.subbox=true: per draw unit, two sub-boxes A and B covering a 2-way partition of its quads (the one with the
 	 * least summed surface area over x / y / z splits at every integer plane), coded as 4-bit inward offsets from the union box's
@@ -74,8 +77,8 @@ public final class OwnQuads {
 	static final boolean BUCKET_SUFFIX = "suffix".equals(System.getProperty("mcopt.own.mesh.bucketClass"));
 
 	/**
-	 * Sub-box words of the units in runs (OwnTerrain.Layer.runs), given every quad's whole-block box (OwnTerrain.box bytes) in arena
-	 * order; tally[0..5] accumulates (units, split units, union volume, A+B volume, union area, A+B area) when non-null.
+	 * Exhaustive reference for verifying OwnSubBoxes. Inputs are whole-block boxes in arena order.
+	 * When present, tally[0..5] accumulates units, split units, union volume, A+B volume, union area and A+B area.
 	 */
 	static int[] subboxes(int[] runs, int[] lo, int[] hi, long @org.jspecify.annotations.Nullable [] tally) {
 		int units = runs.length / OwnTerrain.RUN_INTS;
@@ -168,7 +171,7 @@ public final class OwnQuads {
 
 	/** CLUSTER: whether a unit must end between two consecutive quads of bucket b (plane or cell changes). */
 	static boolean cut(int b, float planeA, int loA, float planeB, int loB) {
-		if (CELL) return cellOf(loA) != cellOf(loB);
+		if (CELL) return ((loA ^ loB) & CELL_MASK) != 0;
 		if (b != 6 && planeA != planeB) return true;
 		int ax = (loA & 255) >> CELL_SHIFT, ay = (loA >>> 8 & 255) >> CELL_SHIFT, az = (loA >>> 16 & 255) >> CELL_SHIFT;
 		int bx = (loB & 255) >> CELL_SHIFT, by = (loB >>> 8 & 255) >> CELL_SHIFT, bz = (loB >>> 16 & 255) >> CELL_SHIFT;
@@ -248,9 +251,29 @@ public final class OwnQuads {
 		}
 
 		private boolean ordered;
-		private long[] keys = new long[64];
+		// Reused by every bucket of this worker's layer. The mesh retains only its final runs and sub-boxes.
+		private long[] keys = new long[0];
 		private long scratch;
-		private int scratchCap;
+		private float[] sortedPlane;
+		private int[] sortedLo, sortedHi, sortedMat;
+		private byte[] sortedClass;
+		private final int[][] starts = new int[BUCKETS][];
+		private final int[] units = new int[BUCKETS];
+
+		private void ensureSortCapacity(int n) {
+			if (this.keys.length >= n) return;
+			int cap = Math.max(64, Math.max(n, this.keys.length * 2));
+			long bytes = (long) cap * QUAD;
+			long ptr = this.scratch == 0 ? MemoryUtil.nmemAlloc(bytes) : MemoryUtil.nmemRealloc(this.scratch, bytes);
+			if (ptr == 0) throw new OutOfMemoryError("own mesh sorting");
+			this.scratch = ptr;
+			this.sortedPlane = new float[cap];
+			this.sortedLo = new int[cap];
+			this.sortedHi = new int[cap];
+			this.sortedMat = new int[cap];
+			this.sortedClass = new byte[cap];
+			this.keys = new long[cap];
+		}
 
 		void reset() {
 			java.util.Arrays.fill(this.count, 0);
@@ -304,40 +327,42 @@ public final class OwnQuads {
 			for (int b = 0; b < BUCKETS; b++) {
 				int n = this.count[b];
 				if (n < 2) continue;
-				if (this.keys.length < n) this.keys = new long[Math.max(n, this.keys.length * 2)];
+				this.ensureSortCapacity(n);
 				long[] k = this.keys;
-				for (int i = 0; i < n; i++) k[i] = key(b, this.plane[b][i], this.lo[b][i], i);
-				java.util.Arrays.sort(k, 0, n);
-				if (this.scratchCap < n) {
-					this.scratch = this.scratch == 0 ? MemoryUtil.nmemAlloc((long) n * QUAD) : MemoryUtil.nmemRealloc(this.scratch, (long) n * QUAD);
-					this.scratchCap = n;
+				float[] pl = this.plane[b];
+				int[] lo = this.lo[b], hi = this.hi[b], mt = this.mat[b];
+				byte[] cl = this.cls[b];
+				boolean sorted = true;
+				long previous = Long.MIN_VALUE;
+				for (int i = 0; i < n; i++) {
+					long next = key(b, pl[i], lo[i], i);
+					if (next < previous) sorted = false;
+					k[i] = previous = next;
 				}
-				long src = this.addr[b], dst = this.scratch;
-				float[] pl = this.plane[b], npl = new float[pl.length];
-				int[] lo = this.lo[b], hi = this.hi[b], nlo = new int[lo.length], nhi = new int[hi.length], mt = this.mat[b], nmt = new int[mt.length];
-				byte[] cl = this.cls[b], ncl = new byte[cl.length];
-				long qsrc = this.qaddr[b], qdst = 0;
+				if (sorted) continue;
+				java.util.Arrays.sort(k, 0, n);
+
+				long src = this.addr[b], dst = this.scratch, qsrc = this.qaddr[b];
 				if (qsrc != 0) {
-					qdst = MemoryUtil.nmemAlloc((long) n * OwnQrec.BYTES);
-					for (int i = 0; i < n; i++) MemoryUtil.memCopy(qsrc + (k[i] & 0xFFFFFF) * OwnQrec.BYTES, qdst + (long) i * OwnQrec.BYTES, OwnQrec.BYTES);
-					MemoryUtil.memCopy(qdst, qsrc, (long) n * OwnQrec.BYTES);
-					MemoryUtil.nmemFree(qdst);
+					// Each 40-byte record fits in the same scratch space as a 64-byte quad.
+					for (int i = 0; i < n; i++) MemoryUtil.memCopy(qsrc + (k[i] & 0xFFFFFF) * OwnQrec.BYTES, dst + (long) i * OwnQrec.BYTES, OwnQrec.BYTES);
+					MemoryUtil.memCopy(dst, qsrc, (long) n * OwnQrec.BYTES);
 				}
 				for (int i = 0; i < n; i++) {
 					int q = (int) (k[i] & 0xFFFFFF);
 					MemoryUtil.memCopy(src + (long) q * QUAD, dst + (long) i * QUAD, QUAD);
-					npl[i] = pl[q];
-					nlo[i] = lo[q];
-					nhi[i] = hi[q];
-					nmt[i] = mt[q];
-					ncl[i] = cl[q];
+					this.sortedPlane[i] = pl[q];
+					this.sortedLo[i] = lo[q];
+					this.sortedHi[i] = hi[q];
+					this.sortedMat[i] = mt[q];
+					this.sortedClass[i] = cl[q];
 				}
 				MemoryUtil.memCopy(dst, src, (long) n * QUAD);
-				this.plane[b] = npl;
-				this.lo[b] = nlo;
-				this.hi[b] = nhi;
-				this.mat[b] = nmt;
-				this.cls[b] = ncl;
+				System.arraycopy(this.sortedPlane, 0, pl, 0, n);
+				System.arraycopy(this.sortedLo, 0, lo, 0, n);
+				System.arraycopy(this.sortedHi, 0, hi, 0, n);
+				System.arraycopy(this.sortedMat, 0, mt, 0, n);
+				System.arraycopy(this.sortedClass, 0, cl, 0, n);
 			}
 		}
 
@@ -449,11 +474,11 @@ public final class OwnQuads {
 
 		private int[] runsOnce(int run) {
 			this.order();
-			int[][] starts = new int[BUCKETS][];
-			int[] units = new int[BUCKETS];
+			int[][] starts = this.starts;
+			int[] units = this.units;
 			int runCount = 0;
 			for (int b = 0; b < BUCKETS; b++) {
-				starts[b] = new int[this.count[b] + 1];
+				if (starts[b] == null || starts[b].length <= this.count[b]) starts[b] = new int[this.cap[b] + 1];
 				units[b] = OwnQuads.units(b, this.count[b], run, this.plane[b], this.lo[b], starts[b]);
 				runCount += units[b];
 			}

@@ -139,7 +139,7 @@ public final class OwnMeshVerify {
 					for (int k = 0; k < 6; k++) SUB_TALLY[k] += tally[k];
 				}
 				int[][] boxes = ours.arenaBoxes();
-				int[] ownSubs = OwnQuads.subboxes(ownRuns, boxes[0], boxes[1], null);
+				int[] ownSubs = OwnSubBoxes.build(ownRuns, ours.lo, ours.hi);
 				boolean subsOk = Arrays.equals(refSubs, ownSubs);
 				// containment: each quad's box inside A or inside B (decoded as the test side will)
 				for (int u = 0; u < ownRuns.length / OwnTerrain.RUN_INTS && subsOk; u++) {

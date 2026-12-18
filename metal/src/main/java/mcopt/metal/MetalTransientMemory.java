@@ -44,15 +44,38 @@ final class MetalTransientMemory implements TransientMemory {
 
 	@Override
 	public GpuBufferSlice.MappedView allocateStaging(long size, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
-		TransientBlockAllocator.Allocation<Block> a = this.gpu.allocate(size, alignment, minimumAllocation, elementSize);
-		Transient buffer = new Transient(a.block(), usage, this.submitIndex);
-		return new GpuBufferSlice.MappedView(new GpuBufferSlice(buffer, a.offset(), a.size()),
-			MemoryUtil.memByteBuffer(buffer.address + a.offset(), (int) a.size()), () -> {});
+		GpuBufferSlice slice = this.allocateGpu(size, alignment, usage, minimumAllocation, elementSize);
+		return new GpuBufferSlice.MappedView(slice, MemoryUtil.memByteBuffer(address(slice), Math.toIntExact(slice.length())), () -> {});
 	}
 
 	@Override
 	public GpuBufferSlice allocateGpu(long size, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
-		return this.allocateStaging(size, alignment, usage, minimumAllocation, elementSize).slice();
+		TransientBlockAllocator.Allocation<Block> a = this.gpu.allocate(size, alignment, minimumAllocation, elementSize);
+		return new GpuBufferSlice(new Transient(a.block(), usage, this.submitIndex), a.offset(), a.size());
+	}
+
+	// Shared Metal storage is already mapped. Only build a Java view when the caller requests one.
+	private static long address(GpuBufferSlice slice) {
+		return ((MetalBuffer) slice.buffer()).address + slice.offset();
+	}
+
+	private static void copy(ByteBuffer src, long dst, long available) {
+		int bytes = (int) Math.min(available, src.remaining());
+		if (bytes == 0) return;
+		if (src.isDirect()) MemoryUtil.memCopy(MemoryUtil.memAddress(src), dst, bytes);
+		else MemoryUtil.memByteBuffer(dst, bytes).put(0, src, src.position(), bytes);
+	}
+
+	@Override
+	public GpuBufferSlice uploadStaging(ByteBuffer data, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
+		return this.uploadGpu(data, alignment, usage, minimumAllocation, elementSize);
+	}
+
+	@Override
+	public GpuBufferSlice uploadGpu(ByteBuffer data, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
+		GpuBufferSlice slice = this.allocateGpu(Mth.roundToward((long) data.remaining(), alignment), alignment, usage, minimumAllocation, elementSize);
+		copy(data, address(slice), slice.length());
+		return slice;
 	}
 
 	@Override
@@ -69,15 +92,15 @@ final class MetalTransientMemory implements TransientMemory {
 	public GpuBufferSlice uploadGpu(List<ByteBuffer> data, long alignment, @GpuBuffer.Usage int usage, long minimumAllocation, long elementSize) {
 		long total = 0;
 		for (ByteBuffer b : data) total = Mth.roundToward(total + b.remaining(), alignment);
-		GpuBufferSlice.MappedView mapped = this.allocateStaging(total, alignment, usage, minimumAllocation, elementSize);
-		long dst = MemoryUtil.memAddress(mapped.data());
+		GpuBufferSlice slice = this.allocateGpu(total, alignment, usage, minimumAllocation, elementSize);
+		long dst = address(slice);
 		long offset = 0;
 		for (ByteBuffer b : data) {
-			if (offset >= mapped.slice().length()) break;
-			MemoryUtil.memCopy(MemoryUtil.memAddress(b), dst + offset, Math.min(mapped.slice().length() - offset, b.remaining()));
+			if (offset >= slice.length()) break;
+			copy(b, dst + offset, slice.length() - offset);
 			offset = Mth.roundToward(offset + b.remaining(), alignment);
 		}
-		return mapped.slice();
+		return slice;
 	}
 
 	@Override
@@ -88,13 +111,14 @@ final class MetalTransientMemory implements TransientMemory {
 	@Override
 	public List<GpuBufferSlice> multiUploadGpu(List<ByteBuffer> data, long alignment, @GpuBuffer.Usage int usage) {
 		List<GpuBufferSlice> out = new ArrayList<>(data.size());
-		for (ByteBuffer b : data) out.add(this.uploadGpu(List.of(b), alignment, usage, b.remaining(), 1L));
+		for (ByteBuffer b : data) out.add(this.uploadGpu(b, alignment, usage));
 		return out;
 	}
 
 	private record Block(MetalBuffer buffer, long size) implements TransientBlockAllocator.Allocator.Block {
 		Block(MetalEncoder encoder, long handle, long size) {
 			this(new MetalBuffer(encoder, handle, 0, size), size);
+			if (this.buffer.address == 0) throw new OutOfMemoryError("Metal transient buffer: " + size + " bytes");
 		}
 
 		@Override

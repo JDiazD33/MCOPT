@@ -2,6 +2,7 @@ package mcopt.metal.mixin.own;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.SortedSet;
@@ -48,26 +49,24 @@ abstract class OwnIntBlockEntitiesMixin {
 	@Shadow
 	private @Nullable ClientLevel level;
 	@Unique
-	private final int[] mcopt$count = new int[1];
-	@Unique
 	private long mcopt$frames, mcopt$bad, mcopt$lastLog;
 
 	@Inject(method = "extractVisibleBlockEntities", at = @At("HEAD"), cancellable = true)
 	private void mcopt$blockEntities(Camera camera, float deltaPartialTick, LevelRenderState levelRenderState, CallbackInfo ci) {
 		if (!OwnVisible.ON && !OwnVisible.VERIFY || OwnTerrain.get() == null) return;
 		long chunkFadeDuration = Util.toMillis(this.minecraft.options.chunkSectionFadeInTime().get());
-		SectionRenderDispatcher.RenderSection[] sections = OwnVisible.visibleWithBlockEntities(this.mcopt$count);
-		int n = this.mcopt$count[0];
+		List<SectionRenderDispatcher.RenderSection> sections = this.levelRenderer.visibleSections();
+		BitSet selected = OwnVisible.visibleWithBlockEntities();
 		if (OwnVisible.VERIFY) {
 			List<BlockEntity> ours = new ArrayList<>(), vanilla = new ArrayList<>();
-			for (int i = 0; i < n; i++) collect(sections[i], chunkFadeDuration, ours);
+			for (int i = selected.nextSetBit(0); i >= 0; i = selected.nextSetBit(i + 1)) collect(sections.get(i), chunkFadeDuration, ours);
 			for (SectionRenderDispatcher.RenderSection s : this.levelRenderer.visibleSections()) collect(s, chunkFadeDuration, vanilla);
 			this.mcopt$frames++;
 			if (!ours.equals(vanilla)) this.mcopt$bad++;
 			long now = System.nanoTime();
 			if (now - this.mcopt$lastLog > 5_000_000_000L) {
 				System.out.println("mcopt-own visible verify: " + this.mcopt$frames + " frames, block-entity sequence mismatches " + this.mcopt$bad
-					+ " (this frame " + vanilla.size() + " block entities in " + n + " candidate sections)");
+					+ " (this frame " + vanilla.size() + " block entities in " + selected.cardinality() + " candidate sections)");
 				this.mcopt$lastLog = now;
 			}
 			return;
@@ -78,8 +77,8 @@ abstract class OwnIntBlockEntitiesMixin {
 		double camY = cameraPos.y();
 		double camZ = cameraPos.z();
 		PoseStack poseStack = new PoseStack();
-		for (int i = 0; i < n; i++) {
-			SectionRenderDispatcher.RenderSection section = sections[i];
+		for (int i = selected.nextSetBit(0); i >= 0; i = selected.nextSetBit(i + 1)) {
+			SectionRenderDispatcher.RenderSection section = sections.get(i);
 			List<BlockEntity> renderableBlockEntities = section.getSectionMesh().getRenderableBlockEntities();
 			if (!renderableBlockEntities.isEmpty() && !(section.getVisibility(Util.getMillis(), chunkFadeDuration) < 0.3F)) {
 				for (BlockEntity blockEntity : renderableBlockEntities) {

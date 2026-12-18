@@ -1,6 +1,7 @@
 package mcopt.metal.own;
 
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import org.lwjgl.system.MemoryUtil;
 
 /**
@@ -30,10 +31,11 @@ final class OwnQrec {
 	 * the GPU compares every record corner as quadCorner / ownVertex decode it with the copy (own_qrec_verify, logged).
 	 */
 	static final boolean VERIFY = ON && Boolean.getBoolean("mcopt.own.mesh.qrecVerify") && !OwnMaterials.ON;  // (the unit's +24 is the materials' otherwise)
-	private static final AtomicLong QUADS = new AtomicLong(), LAYERS = new AtomicLong(), STUBS = new AtomicLong(), RAW_LAYERS = new AtomicLong(),
-		HINTED = new AtomicLong(), UNIFORM = new AtomicLong(), GREY = new AtomicLong(), ALPHA = new AtomicLong(), CHECKED = new AtomicLong(), BAD = new AtomicLong();
-	private static final long[] WHY = new long[4];
-	private static long logAt;
+	private static final AtomicLong LAYERS = new AtomicLong(), RAW_LAYERS = new AtomicLong(), CHECKED = new AtomicLong(), BAD = new AtomicLong();
+	// Meshing workers update these per quad. Sum the modes only when logging, avoiding a second shared write.
+	private static final LongAdder HINTED = new LongAdder(), UNIFORM = new LongAdder(), GREY = new LongAdder(), ALPHA = new LongAdder(), STUBS = new LongAdder();
+	private static final LongAdder[] WHY = {new LongAdder(), new LongAdder(), new LongAdder(), new LongAdder()};
+	private static volatile long logAt;
 
 	private OwnQrec() {
 	}
@@ -88,18 +90,18 @@ final class OwnQrec {
 			t = rgb;
 			g = alpha | (col1 >>> 24) << 8 | (col2 >>> 24) << 16 | (col3 >>> 24) << 24;
 			sel |= MODE_ALPHA;
-			ALPHA.incrementAndGet();
+			ALPHA.increment();
 		} else if (hinted && colourOk(t = tint & 0x00FFFFFF | alpha << 24, greys, col0, col1, col2, col3)) {
 			g = greys;
-			HINTED.incrementAndGet();
+			HINTED.increment();
 		} else if (col0 == col1 && col0 == col2 && col0 == col3) {
 			t = col0;
 			g = -1;
-			UNIFORM.incrementAndGet();
+			UNIFORM.increment();
 		} else if (isGrey(col0) && isGrey(col1) && isGrey(col2) && isGrey(col3)) {
 			t = 0x00FFFFFF | alpha << 24;
 			g = col0 & 255 | (col1 & 255) << 8 | (col2 & 255) << 16 | (col3 & 255) << 24;
-			GREY.incrementAndGet();
+			GREY.increment();
 		} else {
 			return why(3);
 		}
@@ -107,7 +109,6 @@ final class OwnQrec {
 		MemoryUtil.memPutInt(r + 24, t);
 		MemoryUtil.memPutInt(r + 28, g);
 		for (int k = 0; k < 4; k++) MemoryUtil.memPutShort(r + 32 + 2 * k, MemoryUtil.memGetShort(q + 16L * k + 6));
-		QUADS.incrementAndGet();
 		return true;
 	}
 
@@ -115,7 +116,7 @@ final class OwnQrec {
 	static void stub(long r, int raw) {
 		MemoryUtil.memPutInt(r, STUB);
 		MemoryUtil.memPutInt(r + 4, raw);
-		STUBS.incrementAndGet();
+		STUBS.increment();
 	}
 
 	static boolean isStub(long r) {
@@ -127,6 +128,8 @@ final class OwnQrec {
 	}
 
 	private static boolean colourOk(int t, int g, int c0, int c1, int c2, int c3) {
+		// With equal light at all four corners the tint only needs to be evaluated once.
+		if (g == (g & 255) * 0x01010101) return c0 == c1 && c0 == c2 && c0 == c3 && colour(t, g & 255) == c0;
 		return colour(t, g & 255) == c0 && colour(t, g >>> 8 & 255) == c1 && colour(t, g >>> 16 & 255) == c2 && colour(t, g >>> 24) == c3;
 	}
 
@@ -136,9 +139,7 @@ final class OwnQrec {
 	}
 
 	private static boolean why(int k) {
-		synchronized (WHY) {
-			WHY[k]++;
-		}
+		WHY[k].increment();
 		return false;
 	}
 
@@ -193,8 +194,10 @@ final class OwnQrec {
 			synchronized (WHY) {
 				if (now <= logAt) return;
 				logAt = now + 5_000_000_000L;
+				long hinted = HINTED.sum(), uniform = UNIFORM.sum(), grey = GREY.sum(), alpha = ALPHA.sum();
 				System.out.printf("mcopt-own mesh qrec: layers %d (%d from vanilla meshes), records %d (hinted %d, uniform %d, grey %d, alpha %d), stubs %d (position %d, uv %d, alpha %d, colour %d)%s%n",
-					LAYERS.get(), RAW_LAYERS.get(), QUADS.get(), HINTED.get(), UNIFORM.get(), GREY.get(), ALPHA.get(), STUBS.get(), WHY[0], WHY[1], WHY[2], WHY[3],
+					LAYERS.get(), RAW_LAYERS.get(), hinted + uniform + grey + alpha, hinted, uniform, grey, alpha, STUBS.sum(),
+					WHY[0].sum(), WHY[1].sum(), WHY[2].sum(), WHY[3].sum(),
 					CHECK ? "; check: " + CHECKED.get() + " quads, " + BAD.get() + " differ" : "");
 			}
 		}

@@ -175,7 +175,7 @@ public final class OwnMesher {
 			if (!blockState.isAir()) {
 				try {
 					if (blockState.isSolidRender()) {
-						if (ownVis != null) ownVis.setOpaque(i & 15, i >> 4 & 15, i >> 8);
+						if (ownVis != null) ownVis.setOpaque(i);
 						else visGraph.setOpaque(pos);
 					}
 					if (blockState.hasBlockEntity() && startedLayers != null) {

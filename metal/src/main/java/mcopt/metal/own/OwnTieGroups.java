@@ -153,6 +153,10 @@ public final class OwnTieGroups {
 		/** X_ONLY: quad q has its sorted key (groupsX probes only those solid quads); groupsX's reusable arrays */
 		boolean[] keyed = new boolean[0], root = new boolean[0], inner = new boolean[0];
 		final int[][] count = new int[2][OwnQuads.BUCKETS];
+		// nearX builds only the lists it queries. Keep their storage, but invalidate all lengths per mesh.
+		final long[][] cells = new long[8][0];
+		final int[] cellCounts = new int[8];
+		int[] axis = new int[0];
 		long[] byRoot = new long[0];
 		int[] tab = new int[0];
 		final long[] c = new long[4];
@@ -174,6 +178,7 @@ public final class OwnTieGroups {
 			this.layer = new byte[c];
 			this.bucket = new byte[c];
 			this.keyed = new boolean[c];
+			if (X_ONLY && OwnPosTable.ON) this.axis = new int[c];
 			this.inner = new boolean[c];
 			this.root = new boolean[c];
 			this.byRoot = new long[c];
@@ -282,7 +287,7 @@ public final class OwnTieGroups {
 		long t2 = System.nanoTime();
 		EDGE_NS.add(t2 - t1);
 		if (X_ONLY) {
-			int[] gx = groupsX(s, n, units);
+			int[] gx = groupsX(s, quads.layers[0].total(), n, units);
 			GROUP_NS.add(System.nanoTime() - t2);
 			MESHES.increment();
 			QUADS.add(n);
@@ -325,7 +330,7 @@ public final class OwnTieGroups {
 					for (int dy = -1; dy <= 1; dy++)
 						for (int dz = -1; dz <= 1; dz++) {
 							long key = c + ((long) dx << 18) + ((long) dy << 9) + dz;
-							int lo = lowerBound(cells, key << 21);
+							int lo = lowerBound(cells, cells.length, key << 21);
 							for (int k = lo; k < n && cells[k] >>> 21 == key; k++) {
 								int o = (int) (cells[k] & 0x1FFFFF);
 								if (o == q || find(par, o) == find(par, q)) continue;
@@ -517,10 +522,9 @@ public final class OwnTieGroups {
 	 * bucket 6 quad within 2 TOL of planar on an axis, against that axis's buckets and the bucket 6 quads; any other bucket 6 quad
 	 * against bucket 6 only (a quad within TOL of it isn't axis-planar). Candidates by 1/8-block centroid cell, 27 cells.
 	 */
-	private static int[] groupsX(Scratch s, int n, int[] units) {
+	private static int[] groupsX(Scratch s, int solid, int n, int[] units) {
 		long tg0 = System.nanoTime();
-		int nc = 0;
-		for (int q = 0; q < n; q++) if (s.layer[q] == 1) nc++;
+		int nc = n - solid; // build appends the cutout layer after all the solid quads
 		int[] out = {units[0], units[1], 0};
 		if (nc == 0 || nc == n) return out;  // (one layer only: nothing to pair)
 		int[] par = s.par(n);
@@ -529,15 +533,14 @@ public final class OwnTieGroups {
 		if (s.tab.length < cap) s.tab = new int[cap];
 		int[] tab = s.tab;
 		Arrays.fill(tab, 0, cap, -1);
-		for (int q = 0; q < n; q++) {
-			if (s.layer[q] != 1) continue;
+		for (int q = solid; q < n; q++) {
 			int h = (int) (hash(s, q) & (cap - 1));
 			while (tab[h] >= 0) h = (h + 1) & (cap - 1);
 			tab[h] = q;
 		}
 		boolean joined = false;
-		for (int q = 0; q < n; q++) {
-			if (s.layer[q] != 0 || !s.keyed[q]) continue;
+		for (int q = 0; q < solid; q++) {
+			if (!s.keyed[q]) continue;
 			for (int h = (int) (hash(s, q) & (cap - 1)); tab[h] >= 0; h = (h + 1) & (cap - 1)) {
 				int c = tab[h];
 				if (same(s, q, c) && facesAlike(s.bucket[q], s.bucket[c])) {
@@ -548,7 +551,7 @@ public final class OwnTieGroups {
 		}
 		long tn = System.nanoTime();
 		EXACTX_NS.add(tn - tg0);
-		if (OwnPosTable.ON) joined |= nearX(s, n, par);
+		if (OwnPosTable.ON) joined |= nearX(s, solid, n, par);
 		NEARX_NS.add(System.nanoTime() - tn);
 		if (!joined) return out;
 		// components: every joined quad by root (only joined ones: a cutout / solid pair or more)
@@ -572,15 +575,12 @@ public final class OwnTieGroups {
 			while (j < m && byRoot[j] >>> 21 == byRoot[i] >>> 21) j++;
 			int cnt = j - i;
 			if (cnt >= 2) {
-				int[] mem = new int[cnt];
-				for (int a = 0; a < cnt; a++) {
-					int q = (int) (byRoot[i + a] & 0x1FFFFF);
-					mem[a] = s.unit[q] << 6 | s.lq[q];
-				}
-				Arrays.sort(mem);
 				g[w++] = cnt | X;
-				System.arraycopy(mem, 0, g, w, cnt);
-				w += cnt;
+				for (int a = i; a < j; a++) {
+					int q = (int) (byRoot[a] & 0x1FFFFF);
+					g[w++] = s.unit[q] << 6 | s.lq[q];
+				}
+				Arrays.sort(g, w - cnt, w);
 				groups++;
 				MEMBERS.add(cnt);
 			}
@@ -612,15 +612,15 @@ public final class OwnTieGroups {
 	}
 
 	/** X_ONLY's near pass: joins every solid / cutout pair within TOL where one of them has a table code. True if any joined. */
-	private static boolean nearX(Scratch s, int n, int[] par) {
+	private static boolean nearX(Scratch s, int solid, int n, int[] par) {
 		boolean any = false;
 		for (int i = 0; i < 12 * n && !any; i++) any = s.raw[i] >= OwnPosTable.BASE;
 		if (!any) return false;
 		float[] p = new float[12], pa = new float[12], pb = new float[12];
-		int[] axis = new int[n];
+		int[] axis = s.axis;
 		for (int q = 0; q < n; q++) axis[q] = s.bucket[q] < 6 ? s.bucket[q] >> 1 : -2;  // (-2: bucket 6, computed on use)
 		// per layer, candidate cell lists by class (0-2 an axis: its buckets and planar bucket 6 quads; 3 every bucket 6 quad), built on use
-		long[][][] cells = new long[2][4][];
+		Arrays.fill(s.cellCounts, -1);
 		int[] clo = new int[3], chi = new int[3];
 		boolean joined = false;
 		for (int q = 0; q < n; q++) {
@@ -631,27 +631,31 @@ public final class OwnTieGroups {
 			if (axis[q] == -2) axis[q] = planarAxis(s, q, p);
 			// (an axis bucket quad: its axis's class, which holds the near-planar bucket 6 quads too; a planar bucket 6 quad: that and
 			// every bucket 6 quad; any other: bucket 6 only)
-			int[] classes = s.bucket[q] < 6 ? new int[] {axis[q]} : axis[q] >= 0 ? new int[] {axis[q], 3} : new int[] {3};
+			int classes = s.bucket[q] == 6 ? 1 << 3 : 0;
+			if (axis[q] >= 0) classes |= 1 << axis[q];
+			if (s.count[other][6] == 0) {
+				classes &= ~(1 << 3);
+				if (classes == 0 || s.count[other][2 * axis[q]] + s.count[other][2 * axis[q] + 1] == 0) continue;
+			}
 			decode(s.raw, 12 * q, pa);
 			// (the cells its centroid +- TOL touches, as cellKey computes cells: a near quad's centroid is within TOL of it; 1 to 8)
 			for (int a = 0; a < 3; a++) {
 				double c = 0;
-				for (int v = 0; v < 4; v++) c += OwnPosTable.decode(s.raw[12 * q + 3 * v + a]);
+				for (int v = 0; v < 4; v++) c += pa[3 * v + a];
 				clo[a] = (int) Math.floor((c / 4 - TOL * 1.0001) * 8);
 				chi[a] = (int) Math.floor((c / 4 + TOL * 1.0001) * 8);
 			}
-			for (int cl : classes) {
-				// (no quad of the other layer can be in the class: skipped without a list)
-				int[] oc = s.count[other];
-				if (cl == 3 ? oc[6] == 0 : oc[2 * cl] + oc[2 * cl + 1] + oc[6] == 0) continue;
-				long[] list = cells[other][cl];
-				if (list == null) list = cells[other][cl] = cellList(s, n, other, cl, axis, p);
-				if (list.length == 0) continue;  // (no quad of the other layer in that class: e.g. a plant cross and no bucket 6 solid quad)
+			for (; classes != 0; classes &= classes - 1) {
+				int cl = Integer.numberOfTrailingZeros(classes), id = 4 * other + cl;
+				if (s.cellCounts[id] < 0) cellList(s, solid, n, other, cl, p);
+				int size = s.cellCounts[id];
+				if (size == 0) continue;
+				long[] list = s.cells[id];
 				for (int cx = clo[0]; cx <= chi[0]; cx++)
 					for (int cy = clo[1]; cy <= chi[1]; cy++)
 						for (int cz = clo[2]; cz <= chi[2]; cz++) {
 							long key = (long) (cx + 256 & 511) << 18 | (long) (cy + 256 & 511) << 9 | (cz + 256 & 511);
-							for (int k = lowerBound(list, key << 21); k < list.length && list[k] >>> 21 == key; k++) {
+							for (int k = lowerBound(list, size, key << 21); k < size && list[k] >>> 21 == key; k++) {
 								int o = (int) (list[k] & 0x1FFFFF);
 								if (find(par, o) == find(par, q)) continue;
 								decode(s.raw, 12 * o, pb);
@@ -667,18 +671,19 @@ public final class OwnTieGroups {
 	}
 
 	/** Layer l's quads of class cl (nearX), as sorted cellKey << 21 | index. */
-	private static long[] cellList(Scratch s, int n, int l, int cl, int[] axis, float[] p) {
-		long[] a = new long[n];
+	private static void cellList(Scratch s, int solid, int n, int l, int cl, float[] p) {
+		int id = 4 * l + cl;
+		int[] count = s.count[l], axis = s.axis;
+		int max = count[6] + (cl == 3 ? 0 : count[2 * cl] + count[2 * cl + 1]);
+		long[] a = s.cells[id];
+		if (a.length < max) s.cells[id] = a = new long[Math.max(max, a.length * 2)];
 		int m = 0;
-		for (int q = 0; q < n; q++) {
-			if (s.layer[q] != l) continue;
-			if (cl != 3 && s.bucket[q] == 6 && axis[q] == -2) axis[q] = planarAxis(s, q, p);
-			boolean in = cl == 3 ? s.bucket[q] == 6 : s.bucket[q] < 6 ? s.bucket[q] >> 1 == cl : axis[q] == cl;
-			if (in) a[m++] = cellKey(s.raw, 12 * q) << 21 | q;
+		for (int q = l == 0 ? 0 : solid, end = l == 0 ? solid : n; q < end; q++) {
+			if (cl != 3 && axis[q] == -2) axis[q] = planarAxis(s, q, p);
+			if (cl == 3 ? s.bucket[q] == 6 : axis[q] == cl) a[m++] = cellKey(s.raw, 12 * q) << 21 | q;
 		}
-		a = Arrays.copyOf(a, m);
-		Arrays.sort(a);
-		return a;
+		Arrays.sort(a, 0, m);
+		s.cellCounts[id] = m;
 	}
 
 	private static long hash(Scratch s, int i) {
@@ -761,8 +766,8 @@ public final class OwnTieGroups {
 		return key;
 	}
 
-	private static int lowerBound(long[] a, long key) {
-		int lo = 0, hi = a.length;
+	private static int lowerBound(long[] a, int hi, long key) {
+		int lo = 0;
 		while (lo < hi) {
 			int mid = (lo + hi) >>> 1;
 			if (a[mid] < key) lo = mid + 1;

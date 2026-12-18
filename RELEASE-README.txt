@@ -1,4 +1,8 @@
-mcopt @VERSION@
+mcopt @VERSION@ (local build for Minecraft 26.3)
+
+This modified build keeps the original version number. It speeds up visibility checks, builds draw lists in
+the same order as Minecraft and reduces temporary allocations during terrain preparation and Metal uploads.
+Install only one mcopt jar at a time.
 
 A Minecraft performance mod for Apple Silicon Macs. No Sodium needed. VERY MUCH ALPHA: expect bugs, and back up your
 worlds.
@@ -36,5 +40,6 @@ To check it's working: press F3 (fn + F3 on a Mac keyboard); the bottom right sa
 The first launch writes config/mcopt.properties in your game folder (in Prism, the instance's minecraft/config
 folder); profile=none there turns the perf profile off.
 To switch mcopt's renderer off, add mcopt.metal=false to that file (or launch with -Dmcopt.metal=false).
+To use Minecraft's section visibility calculation, add mcopt.own.mesh.vis=false to that file.
 
 Licence: Apache-2.0 (LICENSE, NOTICE).

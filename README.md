@@ -1,4 +1,8 @@
-# mcopt
+# mcopt · R2
+
+This fork is based on [mcopt by Noah Dunnagan](https://github.com/noahdunnagan/mcopt/tree/7b1d0fb).
+R2 changes terrain preparation, visibility and Metal uploads. It keeps the original mod version
+(`0.3.0-alpha.2`). Install only one mcopt JAR.
 
 > [!NOTE]
 > mcopt no longer requires Sodium 🎉
@@ -34,6 +38,25 @@ Shows an fps counter in the top-left corner (hidden with F1 or F3; fn + F1 or fn
 - `profile=none` in `~/Library/Application Support/minecraft/config/mcopt.properties` (in Prism, the instance's
   `minecraft/config` folder) turns it off. The first launch writes that file.
 - Far terrain is an experimental opt-in: `mcopt.lod=true` in the same file, for Macs with 10 or more GPU cores.
+
+## Local build for Minecraft 26.3
+
+This checkout keeps the 0.3.0-alpha.2 mod version. The default `indie` profile computes section visibility by
+following contiguous runs of open blocks. Set `mcopt.own.mesh.vis=false` in `config/mcopt.properties` to use
+Minecraft's visibility calculation. Block entities and translucent terrain use bit sets to preserve the game's
+draw order. Metal uploads use shared memory directly and allocate spare buffer queues only when needed.
+
+Terrain workers reuse sorting buffers and skip buckets that are already in order. They group quads by block
+coordinate to find the same pair of occlusion boxes with fewer scans. They also reuse candidate lists for
+overlapping surfaces and avoid updating a single shared counter for every quad.
+
+With an arm64 JDK 25, Xcode command line tools and Python 3 on an Apple Silicon Mac, run `./gradlew :metal:test`
+to compare visibility with Minecraft 26.3, check draw order, test geometry and exercise actual Metal buffers.
+The tests compare the optimized occlusion boxes with an exhaustive search. Use `-Dmcopt.own.mesh=verify`
+to run that comparison in a world, or `-Dmcopt.own.mesh.qrecCheck=true` to check compact records on the CPU.
+Both checks add work while playing.
+Run `tools/release` to test and package the mod in `dist/mcopt-0.3.0-alpha.2.jar`. Replace any previous mcopt
+jar in your instance when installing this local build.
 
 ## Numbers
 

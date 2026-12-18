@@ -1,48 +1,49 @@
 package mcopt.metal.own;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicIntegerArray;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 
 /**
- * -Dmcopt.own.int.visible=true (or =verify): positions in vanilla's visible-section list, recorded while vanilla fills it
- * (SectionOcclusionGraph.addSectionsInFrustum, one int store per section), so per-frame work that only concerns a few sections
- * can take them in vanilla's order without walking the whole list. Used by OwnIntBlockEntitiesMixin: the sections whose current
- * mesh has block entities (a set kept from RenderSection.setSectionMesh, any thread) are filtered to this generation's visible
- * ones and sorted by their position: the same sections in the same order as vanilla's walk over every visible section.
+ * -Dmcopt.own.int.visible=true (or =verify): record each slot's position while vanilla fills the visible list.
+ * A bit per selected position then gives vanilla order for block entities and reverse order for translucency,
+ * without sorting the candidates or walking all the visible sections.
  */
 public final class OwnVisible {
 	public static final String MODE = System.getProperty("mcopt.own.int.visible", "false");
 	public static final boolean ON = "true".equals(MODE), VERIFY = "verify".equals(MODE);
 
-	/** Bumped whenever vanilla clears its visible list; a section is visible iff its stamp equals it. */
 	private static int generation = 1;
 	private static int[] position = new int[0], stamp = new int[0];
-	/** Sections (by RenderSection.index) whose mesh had block entities when it was set; may hold sections that no longer do. */
+	/** A mesh can be published from a worker. Only the render thread touches the position masks. */
 	private static final ConcurrentHashMap<SectionRenderDispatcher.RenderSection, Boolean> WITH_BE = new ConcurrentHashMap<>();
-	private static SectionRenderDispatcher.RenderSection[] scratch = new SectionRenderDispatcher.RenderSection[64];
-	/** How many leading scratch slots the last visibleWithBlockEntities call filled (the rest are null). */
-	private static int filled;
+	private static final BitSet BLOCK_ENTITIES = new BitSet(), TRANSLUCENT = new BitSet();
+	private static int[] slotAt = new int[0], slotScratch = new int[256];
+	private static BitSet cachedCandidates;
+	private static int cachedVersion, cachedCount;
 
 	private OwnVisible() {
 	}
 
-	/** Render thread: vanilla cleared its visible list. */
+	/** Render thread: vanilla cleared its visible list. Zero is reserved for never-seen slots. */
 	public static void cleared() {
-		generation++;
+		cachedCandidates = null;
+		if (++generation == 0) {
+			Arrays.fill(stamp, 0);
+			generation = 1;
+		}
 	}
 
-	/** Render thread: vanilla is adding section at position (the list's size before the add). */
-	public static void added(SectionRenderDispatcher.RenderSection section, int at) {
-		int i = section.index;
-		if (i >= stamp.length) {
-			int cap = Math.max(1024, Integer.highestOneBit(i) * 2);
+	/** Render thread: vanilla is adding this section at position at (the list's size before the add). */
+	public static void added(int slot, int at) {
+		if (slot >= stamp.length) {
+			int cap = Math.max(1024, Integer.highestOneBit(slot) * 2);
 			stamp = Arrays.copyOf(stamp, cap);
 			position = Arrays.copyOf(position, cap);
 		}
-		stamp[i] = generation;
-		position[i] = at;
+		stamp[slot] = generation;
+		position[slot] = at;
 	}
 
 	/** Any thread: a section's mesh was set; remember it if the new mesh renders block entities. */
@@ -50,79 +51,51 @@ public final class OwnVisible {
 		if (!section.getSectionMesh().getRenderableBlockEntities().isEmpty()) WITH_BE.put(section, Boolean.TRUE);
 	}
 
-	/**
-	 * Render thread: the visible sections that may have block entities, in vanilla's visible order. count receives the number of
-	 * sections in the returned array (a reused scratch array). Sections without block entities any more are dropped from the set
-	 * when they are also not visible (a later mesh with block entities puts them back through meshSet).
-	 */
-	public static SectionRenderDispatcher.RenderSection[] visibleWithBlockEntities(int[] count) {
-		int n = 0, g = generation;
+	/** Render thread: indices into vanilla's current list. No section references survive in the scratch space. */
+	public static BitSet visibleWithBlockEntities() {
+		BLOCK_ENTITIES.clear();
 		for (SectionRenderDispatcher.RenderSection s : WITH_BE.keySet()) {
 			int i = s.index;
-			boolean visible = i < stamp.length && stamp[i] == g;
-			if (!visible) {
-				if (s.getSectionMesh().getRenderableBlockEntities().isEmpty()) {
-					WITH_BE.remove(s, Boolean.TRUE);
-					// a worker may have set a mesh with block entities since the read: its meshSet ran before the removal, so look again
-					if (!s.getSectionMesh().getRenderableBlockEntities().isEmpty()) WITH_BE.put(s, Boolean.TRUE);
-				}
-				continue;
+			if (i < stamp.length && stamp[i] == generation) {
+				BLOCK_ENTITIES.set(position[i]);
+			} else if (s.getSectionMesh().getRenderableBlockEntities().isEmpty()) {
+				WITH_BE.remove(s, Boolean.TRUE);
+				// A worker may have published a new mesh between the read and the removal.
+				meshSet(s);
 			}
-			if (n == scratch.length) scratch = Arrays.copyOf(scratch, n * 2);
-			scratch[n++] = s;
 		}
-		int[] pos = position;
-		Arrays.sort(scratch, 0, n, (a, b) -> Integer.compare(pos[a.index], pos[b.index]));
-		// the slots past n still hold earlier calls' sections (of earlier worlds too, after a level change): clear them so the scratch
-		// array doesn't keep those sections and everything they reach (their dispatcher, buffers, meshes, block entities, level) alive
-		if (n < filled) Arrays.fill(scratch, n, filled, null);
-		filled = n;
-		count[0] = n;
-		return scratch;
+		return BLOCK_ENTITIES;
 	}
 
-	/**
-	 * Render thread: vanilla dropped its ViewArea and with it every RenderSection (LevelRenderer.invalidateCompiledGeometry on joining a
-	 * level or a renderer reload, resetLevelRenderData on leaving one): forget them. Nothing visible changes (none of those sections
-	 * can be visible again, and the new ones enter the set through meshSet when their meshes are set); it only stops this class from
-	 * keeping the old sections, and through them the old level, alive.
-	 */
+	/** A new ViewArea can reuse both slot numbers and the candidate version of the old one. */
 	public static void levelReset() {
 		WITH_BE.clear();
-		scratch = new SectionRenderDispatcher.RenderSection[64];
-		filled = 0;
+		cleared();
 	}
 
-	/**
-	 * Render thread: the slots set in candidates that are visible this generation, in vanilla's visible order REVERSED (far to
-	 * near, as our translucent draw walks the list), into a reused array; count receives the number taken.
-	 */
-	public static int[] visibleSlotsReversed(java.util.BitSet candidates, int candidatesVersion, int[] count) {
-		int g = generation;
-		// the order only changes with a new visible list or a change of the candidate set: reuse it otherwise
-		if (g == cachedGeneration && candidatesVersion == cachedVersion) {
+	/** Render thread: selected slots in far-to-near order, reused until the visible list or candidate set changes. */
+	public static int[] visibleSlotsReversed(BitSet candidates, int candidatesVersion, int[] count) {
+		if (candidates == cachedCandidates && candidatesVersion == cachedVersion) {
 			count[0] = cachedCount;
 			return slotScratch;
 		}
-		int n = 0;
+		TRANSLUCENT.clear();
+		// Visible positions are dense and each section appears once, so they fit in the slot capacity.
+		if (slotAt.length < position.length) slotAt = new int[position.length];
 		for (int i = candidates.nextSetBit(0); i >= 0; i = candidates.nextSetBit(i + 1)) {
-			if (i >= stamp.length || stamp[i] != g) continue;
-			if (n == slotScratch.length) slotScratch = Arrays.copyOf(slotScratch, n * 2);
-			slotScratch[n++] = i;
+			if (i >= stamp.length || stamp[i] != generation) continue;
+			int at = position[i];
+			slotAt[at] = i;
+			TRANSLUCENT.set(at);
 		}
-		// sort by position, descending (positions are distinct within a generation): a small array, insertion-free via keys
-		long[] keys = n <= keyScratch.length ? keyScratch : (keyScratch = new long[Integer.highestOneBit(n) * 2]);
-		for (int j = 0; j < n; j++) keys[j] = (long) position[slotScratch[j]] << 32 | slotScratch[j];
-		Arrays.sort(keys, 0, n);
-		for (int j = 0; j < n; j++) slotScratch[j] = (int) keys[n - 1 - j];
-		count[0] = n;
-		cachedGeneration = g;
+		int n = 0;
+		for (int at = TRANSLUCENT.length() - 1; at >= 0; at = TRANSLUCENT.previousSetBit(at - 1)) {
+			if (n == slotScratch.length) slotScratch = Arrays.copyOf(slotScratch, n * 2);
+			slotScratch[n++] = slotAt[at];
+		}
+		count[0] = cachedCount = n;
+		cachedCandidates = candidates;
 		cachedVersion = candidatesVersion;
-		cachedCount = n;
 		return slotScratch;
 	}
-
-	private static int cachedGeneration = -1, cachedVersion = -1, cachedCount;
-	private static int[] slotScratch = new int[256];
-	private static long[] keyScratch = new long[256];
 }

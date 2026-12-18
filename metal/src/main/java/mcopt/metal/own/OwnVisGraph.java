@@ -1,95 +1,99 @@
 package mcopt.metal.own;
 
+import java.util.Arrays;
 import net.minecraft.client.renderer.chunk.VisibilitySet;
 import net.minecraft.core.Direction;
 
 /**
- * -Dmcopt.own.mesh.vis=true: vanilla's VisGraph restated: the same rule (fewer than 256 opaque cells: all visible; all opaque:
- * none; else flood every open edge cell's component and connect all the faces it touches), on a long[64] bit set and a reused
- * int queue, faces as a bit mask. The result is the same union of face pairs whatever the flood order. One per thread.
+ * Section visibility for the own mesher. Like 26.3's VisGraph, each open component touching the boundary
+ * connects every pair of faces it touches. Flood whole runs along X, with one workspace per compile thread.
  */
 final class OwnVisGraph {
 	static final boolean ON = Boolean.getBoolean("mcopt.own.mesh.vis");
 	private static final ThreadLocal<OwnVisGraph> LOCAL = ThreadLocal.withInitial(OwnVisGraph::new);
 	private static final Direction[] DIRECTIONS = Direction.values();
-	/** Vanilla's INDEX_OF_EDGES order (x, then y, then z loops; index x | y << 8 | z << 4). */
-	private static final int[] EDGES = new int[1352];
+	private static final int ALL_FACES = (1 << 6) - 1;
 
-	static {
-		int n = 0;
-		for (int x = 0; x < 16; x++)
-			for (int y = 0; y < 16; y++)
-				for (int z = 0; z < 16; z++)
-					if (x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15) EDGES[n++] = x | y << 8 | z << 4;
-	}
-
-	private final long[] bits = new long[64];
-	private final int[] queue = new int[4096];
-	private int empty;
+	// OwnMesher visits x | y << 4 | z << 8. Each row's low 16 bits mark opaque or already claimed cells.
+	private final int[] blocked = new int[256];
+	// At most eight disjoint open runs in a 16-cell row. Claim on push so each run enters only once.
+	private final int[] stack = new int[256 * 8];
+	private int opaque;
 
 	static OwnVisGraph get() {
 		OwnVisGraph g = LOCAL.get();
-		java.util.Arrays.fill(g.bits, 0);
-		g.empty = 4096;
+		Arrays.fill(g.blocked, 0);
+		g.opaque = 0;
 		return g;
 	}
 
-	/** Section-relative x, y, z (as vanilla's pos & 15). Called once per opaque cell, as vanilla's setOpaque. */
-	void setOpaque(int x, int y, int z) {
-		int i = x | y << 8 | z << 4;
-		this.bits[i >>> 6] |= 1L << i;
-		this.empty--;
-	}
-
-	private boolean get(int i) {
-		return (this.bits[i >>> 6] & 1L << i) != 0;
-	}
-
-	private void set(int i) {
-		this.bits[i >>> 6] |= 1L << i;
+	/** Once per opaque cell, using the linear index from the mesher's block loop. */
+	void setOpaque(int index) {
+		this.blocked[index >>> 4] |= 1 << (index & 15);
+		this.opaque++;
 	}
 
 	VisibilitySet resolve() {
 		VisibilitySet set = new VisibilitySet();
-		if (4096 - this.empty < 256) {
+		if (this.opaque < 256) {
 			set.setAll(true);
-		} else if (this.empty == 0) {
-			set.setAll(false);
-		} else {
-			for (int start : EDGES) {
-				if (!this.get(start)) {
-					int faces = this.flood(start);
-					for (int a = 0; a < 6; a++) {
-						if ((faces & 1 << a) == 0) continue;
-						for (int b = 0; b < 6; b++) if ((faces & 1 << b) != 0) set.set(DIRECTIONS[a], DIRECTIONS[b], true);
-					}
+			return set;
+		}
+		if (this.opaque == 4096) return set;
+
+		for (int row = 0; row < 256; row++) {
+			int y = row & 15, z = row >>> 4;
+			int boundary = y == 0 || y == 15 || z == 0 || z == 15 ? 0xffff : 0x8001;
+			int seeds;
+			while ((seeds = boundary & ~this.blocked[row]) != 0) {
+				int faces = this.flood(row, Integer.lowestOneBit(seeds));
+				if (faces == ALL_FACES) {
+					set.setAll(true);
+					return set;
+				}
+				// VisibilitySet.set writes both directions, including the same-face diagonal.
+				for (int a = 0; a < 6; a++) {
+					if ((faces & 1 << a) == 0) continue;
+					for (int b = a; b < 6; b++) if ((faces & 1 << b) != 0) set.set(DIRECTIONS[a], DIRECTIONS[b], true);
 				}
 			}
 		}
 		return set;
 	}
 
-	/** The faces (bit = Direction.ordinal(): DOWN 0, UP 1, NORTH 2, SOUTH 3, WEST 4, EAST 5) start's open component touches. */
-	private int flood(int start) {
-		int[] q = this.queue;
-		int head = 0, tail = 0, faces = 0;
-		q[tail++] = start;
-		this.set(start);
-		while (head < tail) {
-			int i = q[head++];
-			int x = i & 15, y = i >> 8 & 15, z = i >> 4 & 15;
-			if (x == 0) faces |= 1 << 4;
-			else if (x == 15) faces |= 1 << 5;
-			if (y == 0) faces |= 1;
-			else if (y == 15) faces |= 1 << 1;
-			if (z == 0) faces |= 1 << 2;
-			else if (z == 15) faces |= 1 << 3;
-			if (y != 0 && !this.get(i - 256)) { this.set(i - 256); q[tail++] = i - 256; }
-			if (y != 15 && !this.get(i + 256)) { this.set(i + 256); q[tail++] = i + 256; }
-			if (z != 0 && !this.get(i - 16)) { this.set(i - 16); q[tail++] = i - 16; }
-			if (z != 15 && !this.get(i + 16)) { this.set(i + 16); q[tail++] = i + 16; }
-			if (x != 0 && !this.get(i - 1)) { this.set(i - 1); q[tail++] = i - 1; }
-			if (x != 15 && !this.get(i + 1)) { this.set(i + 1); q[tail++] = i + 1; }
+	/** Queue every unvisited run in this row overlapping the incoming X mask. */
+	private int claim(int row, int mask, int top) {
+		int walls = this.blocked[row];
+		int open;
+		while ((open = mask & ~walls) != 0) {
+			int seed = Integer.lowestOneBit(open);
+			// First open bit after the preceding wall (or bit 0), then the next wall (or bit 16).
+			int left = Integer.highestOneBit(((walls & (seed - 1)) << 1) | 1);
+			int right = Integer.lowestOneBit((walls | 0x10000) & -seed);
+			int run = right - left;
+			walls |= run;
+			this.stack[top++] = row << 16 | run;
+		}
+		this.blocked[row] = walls;
+		return top;
+	}
+
+	private int flood(int row, int seed) {
+		int top = this.claim(row, seed, 0), faces = 0;
+		while (top != 0) {
+			int entry = this.stack[--top];
+			int r = entry >>> 16, run = entry & 0xffff;
+			if ((run & 1) != 0) faces |= 1 << Direction.WEST.ordinal();
+			if ((run & 0x8000) != 0) faces |= 1 << Direction.EAST.ordinal();
+			if ((r & 15) == 0) faces |= 1 << Direction.DOWN.ordinal();
+			else top = this.claim(r - 1, run, top);
+			if ((r & 15) == 15) faces |= 1 << Direction.UP.ordinal();
+			else top = this.claim(r + 1, run, top);
+			if (r < 16) faces |= 1 << Direction.NORTH.ordinal();
+			else top = this.claim(r - 16, run, top);
+			if (r >= 240) faces |= 1 << Direction.SOUTH.ordinal();
+			else top = this.claim(r + 16, run, top);
+			if (faces == ALL_FACES) break;
 		}
 		return faces;
 	}
